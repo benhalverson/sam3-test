@@ -1,0 +1,61 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+*/.venv/
+*/venv/
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Logs and local runtime files
+*.log
+*.pid
+*.out
+
+# Secrets / environment files
+.env
+.env.*
+!.env.example
+*.env
+
+# Local databases and checkpoints
+*.db
+*.sqlite
+*.sqlite3
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Project-specific generated data
+sam3/backend/uploads/
+sam3/output/
+
+# Media outputs and temp processing files
+sam3/videos/*.tmp
+sam3/videos/*.part
+
+# Frontend local env files (if added later)
+frontend/.env
+frontend/.env.*
+
+videos
