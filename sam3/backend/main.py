@@ -13,10 +13,13 @@ import json
 import asyncio
 from typing import Optional
 from pathlib import Path
-import tempfile
 import os
+from io import BytesIO
 from dotenv import load_dotenv
-from gradio_client import Client, handle_file
+from PIL import Image
+import torch
+from sam3.model_builder import build_sam3_image_model
+from sam3.model.sam3_image_processor import Sam3Processor
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -34,7 +37,8 @@ app.add_middleware(
 )
 
 # Global SAM3 client
-sam3_client: Optional[Client] = None
+sam3_model: Optional[object] = None
+sam3_processor: Optional[Sam3Processor] = None
 
 
 class ConnectionManager:
@@ -64,65 +68,82 @@ manager = ConnectionManager()
 
 
 def initialize_sam3():
-    """Initialize the SAM3 model client"""
-    global sam3_client
-    if sam3_client is None:
+    """Initialize the local SAM3 model and processor."""
+    global sam3_model, sam3_processor
+    if sam3_model is None or sam3_processor is None:
         print("🚀 Initializing SAM3 model...")
-        hf_token = (
-            os.getenv("HF_TOKEN")
-            or os.getenv("HUGGINGFACEHUB_API_TOKEN")
-            or os.getenv("HUGGING_FACE_HUB_TOKEN")
+        checkpoint_path = Path(
+            os.getenv(
+                "SAM3_CHECKPOINT_PATH",
+                BASE_DIR.parent / "models" / "sam3.1" / "sam3.1.pt",
+            )
+        ).expanduser()
+        if not checkpoint_path.exists():
+            raise RuntimeError(
+                "Local SAM3 checkpoint not found. Set SAM3_CHECKPOINT_PATH in .env to a local facebook/sam3.1 checkpoint file."
+            )
+
+        device = os.getenv("SAM3_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+
+        print(f"📦 Loading local SAM3 checkpoint from: {checkpoint_path}")
+        print(f"🖥️ Using device: {device}")
+
+        sam3_model = build_sam3_image_model(
+            checkpoint_path=str(checkpoint_path),
+            version="sam3.1",
+            device=device,
         )
-
-        if hf_token:
-            sam3_client = Client("hasanbasbunar/SAM3", hf_token=hf_token)
-            print("🔐 Using Hugging Face token authentication")
-        else:
-            sam3_client = Client("hasanbasbunar/SAM3")
-            print("⚠️ No Hugging Face token found; using anonymous access")
+        sam3_processor = Sam3Processor(sam3_model)
         print("✅ SAM3 model loaded successfully!")
-    return sam3_client
+    return sam3_model, sam3_processor
 
 
-def extract_bounding_boxes(image_path: str, mask_path: str) -> list[dict]:
+def extract_bounding_boxes(results: dict, prompt: str) -> list[dict]:
     """
-    Extract bounding boxes from segmentation mask
+    Extract bounding boxes from SAM3 post-processed results
     
     Args:
-        image_path: Original image path
-        mask_path: Segmentation mask path
+        results: SAM3 post-processed result dictionary
+        prompt: Detection label
         
     Returns:
         List of bounding box dictionaries with coordinates
     """
     try:
-        # Read the mask
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-        if mask is None:
+        boxes = results.get("boxes")
+        scores = results.get("scores")
+
+        if boxes is None:
             return []
-        
-        # Find contours in the mask
-        contours, _ = cv2.findContours(
-            mask, 
-            cv2.RETR_EXTERNAL, 
-            cv2.CHAIN_APPROX_SIMPLE
-        )
+
+        if hasattr(boxes, "detach"):
+            boxes = boxes.detach().cpu().tolist()
+        if hasattr(scores, "detach"):
+            scores = scores.detach().cpu().tolist()
+
+        scores = scores or []
         
         bboxes = []
-        for i, contour in enumerate(contours):
-            # Get bounding rectangle
-            x, y, w, h = cv2.boundingRect(contour)
-            
+        for i, box in enumerate(boxes):
+            if len(box) != 4:
+                continue
+
+            x1, y1, x2, y2 = box
+            x = int(round(x1))
+            y = int(round(y1))
+            width = int(round(x2 - x1))
+            height = int(round(y2 - y1))
+
             # Filter out very small detections
-            if w > 10 and h > 10:
+            if width > 10 and height > 10:
                 bboxes.append({
                     "id": i,
-                    "x": int(x),
-                    "y": int(y),
-                    "width": int(w),
-                    "height": int(h),
-                    "confidence": 1.0,  # SAM3 doesn't provide confidence scores
-                    "label": "RC car"
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                    "confidence": float(scores[i]) if i < len(scores) else 0.0,
+                    "label": prompt,
                 })
         
         return bboxes
@@ -142,70 +163,14 @@ def detect_in_frame(frame_data: bytes, prompt: str) -> dict:
     Returns:
         Detection results with bounding boxes
     """
-    client = initialize_sam3()
-    frame_path = None
-    retry_frame_path = None
-    mask_path = None
+    _, processor = initialize_sam3()
 
     try:
-        # Save frame to temporary file
-        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tmp_frame:
-            tmp_frame.write(frame_data)
-            frame_path = tmp_frame.name
+        image = Image.open(BytesIO(frame_data)).convert("RGB")
+        inference_state = processor.set_image(image)
+        results = processor.set_text_prompt(state=inference_state, prompt=prompt)
 
-        # HF Space contract:
-        # predict(image, text_prompt, threshold, mask_threshold, api_name="/process_image_text")
-        # Use handle_file to ensure the input is uploaded in the format expected by Gradio.
-        try:
-            response = client.predict(
-                image=handle_file(frame_path),
-                text_prompt=prompt,
-                threshold=0.5,
-                mask_threshold=0.5,
-                api_name="/process_image_text"
-            )
-        except Exception as first_error:
-            # Retry once with a downscaled frame to reduce upstream OOM/processing failures.
-            print(f"⚠️ Primary SAM3 call failed, retrying with smaller frame: {first_error}")
-
-            img = cv2.imdecode(np.frombuffer(frame_data, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if img is None:
-                raise first_error
-
-            h, w = img.shape[:2]
-            max_side = max(h, w)
-            if max_side > 1024:
-                scale = 1024.0 / float(max_side)
-                new_w = max(1, int(w * scale))
-                new_h = max(1, int(h * scale))
-                img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-            with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as retry_tmp:
-                retry_frame_path = retry_tmp.name
-            cv2.imwrite(retry_frame_path, img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-
-            response = client.predict(
-                image=handle_file(retry_frame_path),
-                text_prompt=prompt,
-                threshold=0.5,
-                mask_threshold=0.5,
-                api_name="/process_image_text"
-            )
-
-        print("✅ SAM3 call succeeded using endpoint: /process_image_text")
-
-        # Gradio returns (result, details) for this endpoint.
-        result_image = response[0] if isinstance(response, (list, tuple)) and response else response
-
-        if isinstance(result_image, dict):
-            mask_path = result_image.get("path")
-        elif isinstance(result_image, str):
-            mask_path = result_image
-
-        # Extract bounding boxes from result
-        bboxes = []
-        if mask_path and os.path.exists(mask_path):
-            bboxes = extract_bounding_boxes(frame_path, mask_path)
+        bboxes = extract_bounding_boxes(results, prompt)
 
         return {
             "success": True,
@@ -221,22 +186,6 @@ def detect_in_frame(frame_data: bytes, prompt: str) -> dict:
             "bboxes": [],
             "count": 0
         }
-    finally:
-        if mask_path and os.path.exists(mask_path):
-            try:
-                os.unlink(mask_path)
-            except Exception:
-                pass
-        if frame_path and os.path.exists(frame_path):
-            try:
-                os.unlink(frame_path)
-            except Exception:
-                pass
-        if retry_frame_path and os.path.exists(retry_frame_path):
-            try:
-                os.unlink(retry_frame_path)
-            except Exception:
-                pass
 
 
 async def process_video_stream(video_path: str, prompt: str, websocket: WebSocket):

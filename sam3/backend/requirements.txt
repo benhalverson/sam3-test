@@ -2,8 +2,9 @@ fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 python-multipart>=0.0.6
 websockets>=12.0
-gradio-client>=0.7.0
 opencv-python>=4.8.0
 numpy>=1.24.0
 Pillow>=10.0.0
 python-dotenv>=1.0.0
+# Install a matching PyTorch build for your hardware first.
+git+https://github.com/facebookresearch/sam3.git
